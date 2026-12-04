@@ -1,3 +1,5 @@
+from machine import Pin
+import time
 class Taster: #Um den Button zu entprellen
     def __init__(self, pin_nr, entprell_ms=30):
         self.pin = Pin(pin_nr, Pin.IN, Pin.PULL_UP)

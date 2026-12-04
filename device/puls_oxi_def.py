@@ -4,7 +4,11 @@ from time import ticks_ms, ticks_diff
 ADDR = 0x57
 SAMPLE_RATE = 100      # Messwerte pro Sekunde
 FINGER_MIN = 20000     # IR-Wert, ab dem ein Finger erkannt wird
-MIN_AMP = 300          # Mindest-Signalstärke gegen Rauschen
+FINGER_OFF = 16000     # erst unter diesem Wert gilt der Finger als weg (Hysterese gegen Flackern)
+SLOPE_STEP = 5         # Abfall ueber 5 Samples (50 ms) messen
+MIN_SLOPE = 40         # Mindest-Flankenhoehe gegen Rauschen
+REFRACTORY_MS = 300    # Mindestabstand zwischen zwei Schlaegen (max. 200 bpm)
+MAX_IV_MS = 1500       # laengster gueltiger Abstand (min. 40 bpm)
 
 i2c = I2C(0, scl=Pin(22), sda=Pin(21), freq=400_000)
 
@@ -32,6 +36,8 @@ def sensor_init():
 
 def read_samples():
     n = (reg_read(0x04) - reg_read(0x06)) & 0x1F   # Anzahl neuer Samples
+    if n == 0 and reg_read(0x05):                   # FIFO uebergelaufen (voll): alle 32 lesen
+        n = 32
     if n == 0:
         return []
     data = i2c.readfrom_mem(ADDR, 0x07, 6 * n)     # je 3 Byte Rot + 3 Byte IR
@@ -42,56 +48,54 @@ def read_samples():
     return out
 
 # --- Pulserkennung ---
+# Bei jedem Herzschlag faellt das IR-Signal schnell ab (Blut stroemt ein) und steigt
+# danach langsam wieder an. Erkannt wird deshalb die steile Abfallflanke.
+# Langsame Aenderungen (Finger einschwingen, Atmung, Anpressdruck) stoeren dabei kaum.
 finger = False
-dc = 0.0
-filt = 0.0
-amp = 0.0
+smooth = 0.0
+hist = []
+peak = MIN_SLOPE
 armed = False
 sample_nr = 0
 last_beat = None
 intervals = []
 
 def process(ir):
-    global finger, dc, filt, amp, armed, sample_nr, last_beat, intervals
+    global finger, smooth, hist, peak, armed, sample_nr, last_beat, intervals
     sample_nr += 1
-    if ir < FINGER_MIN:
+    if ir < (FINGER_OFF if finger else FINGER_MIN):
         finger = False
         last_beat = None
         intervals = []
         return
-    if not finger:                      # Finger frisch aufgelegt: Filter neu starten
+    if not finger:                      # Finger frisch aufgelegt: neu starten
         finger = True
-        dc = ir
-        filt = 0.0
-        amp = 0.0
+        smooth = ir
+        hist = [ir] * SLOPE_STEP
+        peak = MIN_SLOPE
         armed = False
-    dc += 0.01 * (ir - dc)                          # langsamer Mittelwert (Gleichanteil)
-    filt += 0.2 * ((ir - dc) - filt)                # geglaettetes Pulssignal
-    amp = max(amp * 0.995, abs(filt), MIN_AMP)      # Signalstaerke mit Abklingen
-    thr = amp * 0.3
-    if filt > thr:
-        armed = True
-    elif filt < -thr and armed:                     # ein Herzschlag erkannt
-        armed = False
-        t = sample_nr * 1000 // SAMPLE_RATE         # Zeit in ms aus dem Sample-Zaehler
-        if last_beat is None:
-            last_beat = t
-        else:
-            iv = t - last_beat
-            if 300 <= iv <= 1500:                   # 40 bis 200 bpm
-                intervals.append(iv)
-                if len(intervals) > 5:
-                    intervals.pop(0)
-                last_beat = t
-            elif iv > 1500:                         # Schlag verpasst: neu starten
-                intervals = []
-                last_beat = t
+    smooth += 0.4 * (ir - smooth)                   # Rauschen glaetten
+    fall = hist.pop(0) - smooth                     # > 0, wenn das Signal faellt
+    hist.append(smooth)
+    peak = max(peak * 0.998, min(fall, 2 * peak), MIN_SLOPE)   # typische Flankenhoehe, Ausreisser begrenzt
+    t = sample_nr * 1000 // SAMPLE_RATE             # Zeit in ms aus dem Sample-Zaehler
+    if fall < 0.25 * peak:
+        armed = True                                # Flanke vorbei, bereit fuer den naechsten Schlag
+    elif fall > 0.6 * peak and armed and (last_beat is None or t - last_beat >= REFRACTORY_MS):
+        armed = False                               # ein Herzschlag erkannt
+        if last_beat is not None and t - last_beat <= MAX_IV_MS:
+            intervals.append(t - last_beat)
+            if len(intervals) > 5:
+                intervals.pop(0)
+        last_beat = t                               # bei verpasstem Schlag nur hier neu ansetzen
 
 def get_bpm():
-    if len(intervals) < 3:
+    n = len(intervals)
+    if n < 2:
         return None
-    mid = sorted(intervals)[len(intervals) // 2]    # Median der letzten Intervalle
-    return 60000 / mid
+    if n < 3:
+        return 60000 * n / sum(intervals)           # erster Schaetzwert aus 2 Abstaenden
+    return 60000 / sorted(intervals)[n // 2]        # Median der letzten Abstaende
 
 # --- Hauptschleife ---
 sensor_init()
