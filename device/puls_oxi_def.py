@@ -7,8 +7,12 @@ FINGER_MIN = 20000     # IR-Wert, ab dem ein Finger erkannt wird
 FINGER_OFF = 16000     # erst unter diesem Wert gilt der Finger als weg (Hysterese gegen Flackern)
 SLOPE_STEP = 5         # Abfall ueber 5 Samples (50 ms) messen
 MIN_SLOPE = 40         # Mindest-Flankenhoehe gegen Rauschen
-REFRACTORY_MS = 300    # Mindestabstand zwischen zwei Schlaegen (max. 200 bpm)
+PEAK_DECAY = 0.998     # Flankenschwelle sinkt langsam (pro Sample) ...
+SILENT_DECAY = 0.95    # ... und schnell, wenn laenger kein Schlag kam (z. B. nach Wackler)
 MAX_IV_MS = 1500       # laengster gueltiger Abstand (min. 40 bpm)
+STALE_MS = 2000        # kein Schlag seit 2 s: alten Wert nicht mehr ausgeben
+CHECK_N = 4            # so viele Abstaende muessen zusammenpassen ...
+CHECK_TOL = 0.2        # ... jeweils hoechstens 20 % vom Median entfernt
 
 i2c = I2C(0, scl=Pin(22), sda=Pin(23), freq=400_000)
 
@@ -52,6 +56,7 @@ def read_samples():
 # danach langsam wieder an. Erkannt wird deshalb die steile Abfallflanke.
 # Langsame Aenderungen (Finger einschwingen, Atmung, Anpressdruck) stoeren dabei kaum.
 finger = False
+finger_since = 0
 smooth = 0.0
 hist = []
 peak = MIN_SLOPE
@@ -60,8 +65,20 @@ sample_nr = 0
 last_beat = None
 intervals = []
 
+def median(vals):
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+def refractory_ms():
+    # Sperrzeit nach einem Schlag: blendet die zweite kleine Welle (dikrote Welle,
+    # ca. 300-400 ms nach dem Schlag) aus. Passt sich an den Puls an, max. 450 ms,
+    # damit auch hohe Pulse (> 130 bpm) noch erkannt werden.
+    if len(intervals) < 3:
+        return 300
+    return min(max(300, median(intervals) // 2), 450)
+
 def process(ir):
-    global finger, smooth, hist, peak, armed, sample_nr, last_beat, intervals
+    global finger, finger_since, smooth, hist, peak, armed, sample_nr, last_beat, intervals
     sample_nr += 1
     if ir < (FINGER_OFF if finger else FINGER_MIN):
         finger = False
@@ -70,6 +87,7 @@ def process(ir):
         return
     if not finger:                      # Finger frisch aufgelegt: neu starten
         finger = True
+        finger_since = sample_nr
         smooth = ir
         hist = [ir] * SLOPE_STEP
         peak = MIN_SLOPE
@@ -77,25 +95,34 @@ def process(ir):
     smooth += 0.4 * (ir - smooth)                   # Rauschen glaetten
     fall = hist.pop(0) - smooth                     # > 0, wenn das Signal faellt
     hist.append(smooth)
-    peak = max(peak * 0.998, min(fall, 2 * peak), MIN_SLOPE)   # typische Flankenhoehe, Ausreisser begrenzt
     t = sample_nr * 1000 // SAMPLE_RATE             # Zeit in ms aus dem Sample-Zaehler
+    since = t - (finger_since * 1000 // SAMPLE_RATE if last_beat is None else last_beat)
+    decay = SILENT_DECAY if since > MAX_IV_MS else PEAK_DECAY
+    peak = max(peak * decay, min(fall, 2 * peak), MIN_SLOPE)   # typische Flankenhoehe
     if fall < 0.25 * peak:
         armed = True                                # Flanke vorbei, bereit fuer den naechsten Schlag
-    elif fall > 0.6 * peak and armed and (last_beat is None or t - last_beat >= REFRACTORY_MS):
+    elif fall > 0.6 * peak and armed and (last_beat is None or t - last_beat >= refractory_ms()):
         armed = False                               # ein Herzschlag erkannt
         if last_beat is not None and t - last_beat <= MAX_IV_MS:
             intervals.append(t - last_beat)
-            if len(intervals) > 5:
+            if len(intervals) > 8:
                 intervals.pop(0)
         last_beat = t                               # bei verpasstem Schlag nur hier neu ansetzen
 
 def get_bpm():
-    n = len(intervals)
-    if n < 2:
+    # Gibt nur einen Wert zurueck, wenn er glaubwuerdig ist, sonst None.
+    if not finger or last_beat is None:
         return None
-    if n < 3:
-        return 60000 * n / sum(intervals)           # erster Schaetzwert aus 2 Abstaenden
-    return 60000 / sorted(intervals)[n // 2]        # Median der letzten Abstaende
+    if sample_nr * 1000 // SAMPLE_RATE - last_beat > STALE_MS:
+        return None                                 # Schlaege bleiben aus: alter Wert ist ueberholt
+    if len(intervals) < CHECK_N:
+        return None
+    recent = intervals[-CHECK_N:]
+    med = median(recent)
+    for iv in recent:
+        if abs(iv - med) > CHECK_TOL * med:
+            return None                             # Abstaende passen nicht zusammen (Wackler, Doppelzaehlung)
+    return 60000 * CHECK_N / sum(recent)
 
 # --- Hauptschleife ---
 sensor_init()
