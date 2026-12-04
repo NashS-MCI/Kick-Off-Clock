@@ -10,7 +10,7 @@ MIN_SLOPE = 40         # Mindest-Flankenhoehe gegen Rauschen
 REFRACTORY_MS = 300    # Mindestabstand zwischen zwei Schlaegen (max. 200 bpm)
 MAX_IV_MS = 1500       # laengster gueltiger Abstand (min. 40 bpm)
 
-i2c = I2C(0, scl=Pin(22), sda=Pin(21), freq=400_000)
+i2c = I2C(0, scl=Pin(22), sda=Pin(23), freq=400_000)
 
 def reg_write(reg, val):
     i2c.writeto_mem(ADDR, reg, bytes([val]))
